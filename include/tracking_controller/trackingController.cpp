@@ -196,6 +196,7 @@ namespace controller{
 		this->targetSub_ = this->nh_.subscribe("/autonomous_flight/target_state", 1, &trackingController::targetCB, this);
 	
 		// controller publisher timer
+		// 每0.01秒发布一次控制命令
 		this->cmdTimer_ = this->nh_.createTimer(ros::Duration(0.01), &trackingController::cmdCB, this);
 
 		if (not this->accControl_){
@@ -256,6 +257,7 @@ namespace controller{
 		this->targetReceived_ = false;
 	}
 
+	// 使用卡尔曼滤波器自动估计无人机的悬停油门值，是一个在线参数辨识系统
 	void trackingController::thrustEstimateCB(const ros::TimerEvent&){
 		if (not this->thrustReady_ or not this->imuReceived_){return;}
 		if (this->kfFirstTime_){
@@ -266,26 +268,36 @@ namespace controller{
 
 		// run estimator when the command thrust is available
 		// sync IMU and command thrust (?)
-		double hoverThrust = this->hoverThrust_;
-		double cmdThrust = this->cmdThrust_;
+		double hoverThrust = this->hoverThrust_;	// 当前估计值
+		double cmdThrust = this->cmdThrust_;		// 当前命令油门百分比
+
+		// IMU加速度（机体坐标系）
 		Eigen::Vector3d currAccBody (this->imuData_.linear_acceleration.x, this->imuData_.linear_acceleration.y, this->imuData_.linear_acceleration.z);
 		Eigen::Vector4d currQuat (this->odom_.pose.pose.orientation.w, this->odom_.pose.pose.orientation.x, this->odom_.pose.pose.orientation.y, this->odom_.pose.pose.orientation.z);
+		
+		// 转换到世界坐标系
 		Eigen::Matrix3d currRot = controller::quat2RotMatrix(currQuat);
 		Eigen::Vector3d currAcc = currRot * currAccBody;	
 
 		// states: Hover thrust
 		double states = hoverThrust;
-		double A = 1;
+		double A = 1;	// 状态转移矩阵（常数系统）（悬停油门是常数，不随时间变化）
 		double H = -(cmdThrust * 9.8) * (1.0/pow(hoverThrust, 2));
 		double z = (currAcc(2) - 9.8); // acceleratoin
 
 		// Kalman filter predict (predict states and propagate var)
+		// stateVar_: 状态估计方差（不确定度）
+		// processNoiseVar_: 过程噪声方差（系统建模误差）
 		states = A * states;
 		this->stateVar_ += this->processNoiseVar_;
 
 		// Kalman filter correction
+		// measureNoiseVar_: 测量噪声方差（IMU误差）
 		double Ivar = std::max(H * this->stateVar_ * H + this->measureNoiseVar_, this->measureNoiseVar_);
 		double K = this->stateVar_ * H/Ivar;
+
+		// 观测值与预测值的差异 
+		// \nu = z - \hat{z} = z_{\text{实际}} - z_{\text{预测}}
 		double I = z - (cmdThrust/hoverThrust - 1.0) * 9.8;
 
 		// double residual;
@@ -311,16 +323,18 @@ namespace controller{
 			// cout << "new estimate is: " << newHoverThrust << endl;
 		}
 
+		// 滑动窗口平滑
 		double prevMinThrust = 0.0;
 		double prevMaxThrust = 1.0;
 		if (this->prevEstimateThrusts_.size() < 10){
 			this->prevEstimateThrusts_.push_back(newHoverThrust);
 		}
 		else{
-			this->prevEstimateThrusts_.pop_front();
-			this->prevEstimateThrusts_.push_back(newHoverThrust);
+			this->prevEstimateThrusts_.pop_front();		// 移除最旧
+			this->prevEstimateThrusts_.push_back(newHoverThrust);		// 添加最新
 			std::deque<double>::iterator itMin = std::min_element(this->prevEstimateThrusts_.begin(), this->prevEstimateThrusts_.end());
 			std::deque<double>::iterator itMax = std::max_element(this->prevEstimateThrusts_.begin(), this->prevEstimateThrusts_.end());
+			// 找出最近10次估计的最大最小值
 			prevMinThrust = *itMin;
 			prevMaxThrust = *itMax;
 		}
